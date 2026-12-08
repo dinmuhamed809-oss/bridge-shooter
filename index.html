@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Bridge Shooter</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100dvh;
+      background: radial-gradient(circle at center, #1e293b 0%, #090d16 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      height: 100dvh;
+      max-width: 540px;
+      max-height: 960px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.85);
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: crosshair;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-wrap">
+    <canvas id="game"></canvas>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Логическое разрешение игры (9:16)
+      const W = 540;
+      const H = 960;
+
+      // Геометрия моста с лёгкой перспективой
+      const ROAD_TOP_LEFT = 125;
+      const ROAD_TOP_RIGHT = W - 125;
+      const ROAD_BOT_LEFT = 58;
+      const ROAD_BOT_RIGHT = W - 58;
+      const PLAYER_Y = H - 155;
+
+      // Адаптация под Retina / HiDPI экраны
+      function resizeCanvas() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      resizeCanvas();
+      window.addEventListener("resize", resizeCanvas);
+
+      // Вспомогательная геометрия дороги на высоте y
+      function getRoadBounds(y) {
+        const t = Math.max(0, Math.min(1, y / H));
+        const left = ROAD_TOP_LEFT + (ROAD_BOT_LEFT - ROAD_TOP_LEFT) * t;
+        const right = ROAD_TOP_RIGHT + (ROAD_BOT_RIGHT - ROAD_TOP_RIGHT) * t;
+        const scale = 0.62 + 0.38 * t;
+        return { left, right, width: right - left, scale };
+      }
+
+      // Простой синтезатор звуков (Web Audio API, без внешних файлов)
+      const Sound = (() => {
+        let audioCtx = null;
+        let muted = false;
+
+        function unlock() {
+          if (!audioCtx) {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            if (AudioContext) audioCtx = new AudioContext();
+          }
+          if (audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
+        }
+
+        function playTone(freq, endFreq, duration, type = "triangle", volume = 0.05) {
+          if (muted || !audioCtx || audioCtx.state !== "running") return;
+          try {
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, now);
+            osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+
+            gain.gain.setValueAtTime(volume, now);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start(now);
+            osc.stop(now + duration);
+          } catch (_) {}
+        }
+
+        return {
+          unlock,
+          toggleMute() {
+            muted = !muted;
+            return muted;
+          },
+          isMuted: () => muted,
+          shoot: () => playTone(520, 190, 0.055, "square", 0.025),
+          hit: () => playTone(210, 110, 0.04, "triangle", 0.03),
+          gate: () => playTone(440, 880, 0.16, "sine", 0.07),
+          turret: () => playTone(330, 740, 0.22, "triangle", 0.08),
+          hurt: () => playTone(140, 55, 0.22, "sawtooth", 0.08),
+          boom: () => playTone(120, 35, 0.35, "sawtooth", 0.1)
+        };
+      })();
+
+      // Рекорд из localStorage
+      const STORAGE_KEY = "bridge_shooter_best_v1";
+      let bestScore = 0;
+      try {
+        bestScore = parseInt(localStorage.getItem(STORAGE_KEY) || "0", 10) || 0;
+      } catch (_) {}
+
+      function saveBest(score) {
+        if (score > bestScore) {
+          bestScore = score;
+          try {
+            localStorage.setItem(STORAGE_KEY, String(bestScore));
+          } catch (_) {}
+        }
+      }
+
+      // Состояние игры
+      let state = null;
+
+      function createInitialState(autoStart = false) {
+        return {
+          phase: autoStart ? "playing" : "start", // start | playing | gameover | victory
+          score: 0,
+          wave: 1,
+          distance: 0,
+          bossTriggerDistance: 2600,
+          scrollSpeed: 230,
+          stripeOffset: 0,
+
+          playerX: W / 2,
+          squad: 1,
+          turrets: 0,
+          hp: 100,
+          maxHp: 100,
+          damage: 10,
+          fireRateBonus: 0,
+          invulnTimer: 0,
+          shakeTimer: 0,
+          shakeStrength: 0,
+
+          fireTimer: 0,
+          spawnTimer: 0.9,
+          waveIndex: 0,
+          bossSpawned: false,
+
+          bullets: [],
+          enemies: [],
+          gates: [],
+          pickups: [],
+          particles: [],
+          floatTexts: []
+        };
+      }
+
+      state = createInitialState(false);
+
+      // Кнопка звука в правом верхнем углу
+      const muteBtn = { x: W - 56, y: 20, w: 38, h: 38 };
+
+      function addFloatText(x, y, text, color = "#ffffff", size = 20) {
+        state.floatTexts.push({
+          x,
+          y,
+          text,
+          color,
+          size,
+          life: 0.85,
+          maxLife: 0.85
+        });
+      }
+
+      function addParticles(x, y, color, count = 10, speedScale = 1) {
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = (50 + Math.random() * 190) * speedScale;
+          state.particles.push({
+            x,
+            y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            life: 0.3 + Math.random() * 0.25,
+            maxLife: 0.55,
+            color,
+            size: 3 + Math.random() * 4.5
+          });
+        }
+      }
+
+      function triggerShake(duration, strength) {
+        state.shakeTimer = Math.max(state.shakeTimer, duration);
+        state.shakeStrength = Math.max(state.shakeStrength, strength);
+      }
+
+      // Генерация волн, ворот, турелей и босса
+      function spawnNextEvent() {
+        if (!state.bossSpawned && state.distance >= state.bossTriggerDistance) {
+          state.bossSpawned = true;
+          const bossHp = 650 + state.squad * 55;
+          state.enemies.push({
+            type: "boss",
+            x: W / 2,
+            y: -95,
+            r: 58,
+            hp: bossHp,
+            maxHp: bossHp,
+            speedY: 55,
+            dirX: 1,
+            hitFlash: 0
+          });
+          addFloatText(W / 2, 220, "БОСС ПРИБЛИЖАЕТСЯ!", "#f87171", 26);
+          return;
+        }
+
+        state.waveIndex += 1;
+        state.wave = 1 + Math.floor(state.distance / 650);
+
+        // Каждая 2-я волна — парные ворота усиления
+        if (state.waveIndex % 2 === 1) {
+          const gateTypes = [
+            { kind: "squad", value: 1 + Math.floor(Math.random() * 2), color: "#3b82f6", label: (v) => `+${v}` },
+            { kind: "squad", value: 2 + Math.floor(Math.random() * 2), color: "#2563eb", label: (v) => `+${v}` },
+            { kind: "damage", value: 3, color: "#a855f7", label: (v) => `УРОН +${v}` },
+            { kind: "rate", value: 1, color: "#06b6d4", label: () => `ТЕМП +` }
+          ];
+
+          // Иногда даём редкие ворота x2
+          if (state.squad <= 12 && Math.random() < 0.22) {
+            gateTypes.push({ kind: "mult", value: 2, color: "#10b981", label: () => `×2` });
+          }
+
+          const pickA = gateTypes[Math.floor(Math.random() * gateTypes.length)];
+          let pickB = gateTypes[Math.floor(Math.random() * gateTypes.length)];
+          if (pickB.kind === "mult" && pickA.kind === "mult") {
+            pickB = { kind: "squad", value: 2, color: "#3b82f6", label: (v) => `+${v}` };
+          }
+
+          state.gates.push(
+            {
+              laneNorm: -0.5,
+              y: -45,
+              h: 52,
+              ...pickA,
+              hits: 0,
+              triggered: false
+            },
+            {
+              laneNorm: 0.5,
+              y: -45,
+              h: 52,
+              ...pickB,
+              hits: 0,
+              triggered: false
+            }
+          );
+
+          // Иногда ставим турель за воротами
+          if (state.turrets < 2 && Math.random() < 0.28) {
+            state.pickups.push({
+              type: "turret",
+              laneNorm: Math.random() < 0.5 ? -0.45 : 0.45,
+              y: -150,
+              r: 22
+            });
+          }
+          return;
+        }
+
+        // Иначе спавним волну зомби (обычные, быстрые, танки)
+        const baseHp = 18 + state.wave * 11;
+        const count = Math.min(11, 5 + Math.floor(state.wave * 0.9));
+
+        for (let i = 0; i < count; i++) {
+          const isTank = state.wave >= 2 && i === Math.floor(count / 2) && Math.random() < 0.45;
+          const isRunner = !isTank && state.wave >= 2 && Math.random() < 0.28;
+          const laneNorm = -0.82 + (i / Math.max(1, count - 1)) * 1.64 + (Math.random() - 0.5) * 0.12;
+
+          state.enemies.push({
+            type: isTank ? "tank" : isRunner ? "runner" : "zombie",
+            laneNorm: Math.max(-0.85, Math.min(0.85, laneNorm)),
+            x: W / 2,
+            y: -30 - i * 26,
+            r: isTank ? 27 : isRunner ? 15 : 18,
+            hp: isTank ? baseHp * 3.1 : isRunner ? Math.round(baseHp * 0.75) : baseHp,
+            maxHp: isTank ? baseHp * 3.1 : isRunner ? Math.round(baseHp * 0.75) : baseHp,
+            speedY: isTank ? 65 : isRunner ? 145 : 95 + Math.random() * 25,
+            hitFlash: 0
+          });
+        }
+      }
+
+      // Стрельба отряда и турелей
+      function fireWeapons() {
+        const visibleSoldiers = Math.min(state.squad, 11);
+        const spread = Math.min(15, 130 / Math.max(1, visibleSoldiers));
+        const startX = state.playerX - ((visibleSoldiers - 1) * spread) / 2;
+
+        for (let i = 0; i < visibleSoldiers; i++) {
+          const sx = startX + i * spread;
+          // Если отряд больше 11, лишние бойцы конвертируются в бонус к урону каждого выстрела
+          const overflowMult = state.squad > 11 ? state.squad / 11 : 1;
+          state.bullets.push({
+            x: sx,
+            y: PLAYER_Y - 22,
+            vx: (i - (visibleSoldiers - 1) / 2) * 5,
+            vy: -740,
+            r: 4.2,
+            dmg: state.damage * overflowMult,
+            color: "#fde047"
+          });
+        }
+
+        // Дополнительные турели по бокам отряда
+        if (state.turrets >= 1) {
+          state.bullets.push({
+            x: state.playerX - 58,
+            y: PLAYER_Y - 12,
+            vx: 0,
+            vy: -820,
+            r: 5,
+            dmg: state.damage * 1.4,
+            color: "#38bdf8"
+          });
+        }
+        if (state.turrets >= 2) {
+          state.bullets.push({
+            x: state.playerX + 58,
+            y: PLAYER_Y - 12,
+            vx: 0,
+            vy: -820,
+            r: 5,
+            dmg: state.damage * 1.4,
+            color: "#38bdf8"
+          });
+        }
+
+        Sound.shoot();
+      }
+
+      function applyGateBonus(gate) {
+        Sound.gate();
+        if (gate.kind === "squad") {
+          state.squad = Math.min(60, state.squad + gate.value);
+          addFloatText(state.playerX, PLAYER_Y - 45, `+${gate.value} БОЕЦ`, "#60a5fa", 22);
+        } else if (gate.kind === "mult") {
+          const added = Math.min(30, state.squad);
+          state.squad = Math.min(60, state.squad + added);
+          addFloatText(state.playerX, PLAYER_Y - 45, `ОТРЯД ×2!`, "#34d399", 24);
+        } else if (gate.kind === "damage") {
+          state.damage += gate.value;
+          addFloatText(state.playerX, PLAYER_Y - 45, `УРОН +${gate.value}`, "#c084fc", 22);
+        } else if (gate.kind === "rate") {
+          state.fireRateBonus = Math.min(0.14, state.fireRateBonus + 0.025);
+          addFloatText(state.playerX, PLAYER_Y - 45, `СКОРОСТРЕЛЬНОСТЬ +`, "#22d3ee", 20);
+        }
+        state.score += 40;
+      }
+
+      // Основной шаг симуляции
+      function update(dt) {
+        if (state.shakeTimer > 0) state.shakeTimer = Math.max(0, state.shakeTimer - dt);
+        if (state.invulnTimer > 0) state.invulnTimer = Math.max(0, state.invulnTimer - dt);
+
+        // Обновление частиц и текста всегда для плавности
+        for (let i = state.particles.length - 1; i >= 0; i--) {
+          const p = state.particles[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.life -= dt;
+          if (p.life <= 0) state.particles.splice(i, 1);
+        }
+
+        for (let i = state.floatTexts.length - 1; i >= 0; i--) {
+          const ft = state.floatTexts[i];
+          ft.y -= 48 * dt;
+          ft.life -= dt;
+          if (ft.life <= 0) state.floatTexts.splice(i, 1);
+        }
+
+        if (state.phase !== "playing") return;
+
+        // Прокрутка дороги
+        const currentScroll = state.bossSpawned ? state.scrollSpeed * 0.45 : state.scrollSpeed;
+        state.distance += currentScroll * dt;
+        state.stripeOffset = (state.stripeOffset + currentScroll * dt) % 90;
+
+        // Движение игрока с клавиатуры
+        const moveSpeed = 380;
+        if (keys.left) state.playerX -= moveSpeed * dt;
+        if (keys.right) state.playerX += moveSpeed * dt;
+
+        // Ограничение в пределах моста на уровне игрока
+        const playerBounds = getRoadBounds(PLAYER_Y);
+        const halfFormation = Math.min(62, 18 + Math.min(state.squad, 11) * 4.5 + state.turrets * 14);
+        state.playerX = Math.max(
+          playerBounds.left + halfFormation,
+          Math.min(playerBounds.right - halfFormation, state.playerX)
+        );
+
+        // Стрельба
+        state.fireTimer -= dt;
+        if (state.fireTimer <= 0) {
+          fireWeapons();
+          const interval = Math.max(0.095, 0.25 - state.fireRateBonus - Math.min(0.05, state.squad * 0.003));
+          state.fireTimer = interval;
+        }
+
+        // Спавн волн
+        state.spawnTimer -= dt;
+        if (state.spawnTimer <= 0) {
+          spawnNextEvent();
+          state.spawnTimer = state.bossSpawned ? 2.8 : Math.max(1.25, 1.85 - state.wave * 0.05);
+        }
+
+        // Пули
+        for (let i = state.bullets.length - 1; i >= 0; i--) {
+          const b = state.bullets[i];
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+          if (b.y < -25 || b.x < 0 || b.x > W) {
+            state.bullets.splice(i, 1);
+          }
+        }
+
+        // Ворота усиления
+        for (let i = state.gates.length - 1; i >= 0; i--) {
+          const g = state.gates[i];
+          g.y += currentScroll * 0.85 * dt;
+
+          const bounds = getRoadBounds(g.y);
+          const gx = bounds.left + bounds.width * (g.laneNorm === -0.5 ? 0.26 : 0.74);
+          const gw = bounds.width * 0.45;
+          const gh = g.h * bounds.scale;
+
+          // Попадание пуль в ворота прокачивает их значение
+          for (let j = state.bullets.length - 1; j >= 0; j--) {
+            const b = state.bullets[j];
+            if (Math.abs(b.x - gx) < gw * 0.5 && Math.abs(b.y - g.y) < gh * 0.5) {
+              state.bullets.splice(j, 1);
+              g.hits += 1;
+              if (g.kind === "squad" && g.hits % 4 === 0 && g.value < 12) {
+                g.value += 1;
+                addFloatText(gx, g.y - 24, "+1", "#93c5fd", 16);
+              } else if (g.kind === "damage" && g.hits % 5 === 0 && g.value < 15) {
+                g.value += 1;
+              }
+              addParticles(b.x, b.y, g.color, 3, 0.6);
+            }
+          }
+
+          // Прохождение отряда через ворота
+          if (!g.triggered && Math.abs(PLAYER_Y - g.y) < gh * 0.5 + 16 && Math.abs(state.playerX - gx) < gw * 0.5 + 14) {
+            g.triggered = true;
+            applyGateBonus(g);
+            addParticles(gx, g.y, g.color, 16, 1.1);
+            state.gates.splice(i, 1);
+            continue;
+          }
+
+          if (g.y > H + 80) {
+            state.gates.splice(i, 1);
+          }
+        }
+
+        // Подбираемые турели
+        for (let i = state.pickups.length - 1; i >= 0; i--) {
+          const p = state.pickups[i];
+          p.y += currentScroll * 0.85 * dt;
+          const bounds = getRoadBounds(p.y);
+          const px = W / 2 + p.laneNorm * (bounds.width * 0.42);
+          const pr = p.r * bounds.scale;
+
+          const dx = state.playerX - px;
+          const dy = PLAYER
+    
